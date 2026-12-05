@@ -194,6 +194,8 @@ def main():
 
     # 1) calendari (1 richiesta per competizione)
     files, cup = {}, load_json("coppe.json", {}) or {}
+    if cup.get("source") != "API-Football":
+        cup = {}  # file del vecchio formato (Understat): si riparte da zero
     cup.setdefault("rows", {})
     for key, (lid, name) in LEAGUES.items():
         old = load_json(f"{key}.json")
@@ -298,7 +300,7 @@ def main():
 
     # 5) stagione scorsa, solo quando il resto e' completo
     prev = load_json("prev.json", None)
-    if not prev or prev.get("season") != season - 1:
+    if not prev or prev.get("season") != season - 1 or "progress" not in prev:
         prev = {"season": season - 1, "players": {}, "progress": {}, "leagues": []}
     if left == 0:
         for key in ("SA", "LL", "BL", "L1", "PL"):
@@ -357,4 +359,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001
+        import traceback
+        log("ERRORE IMPREVISTO:\n" + traceback.format_exc())
+        save_json("stato.json", {"finished": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "sources": {},
+                                 "error": "errore imprevisto", "log": log_lines[-60:]})
+        sys.exit(1)
