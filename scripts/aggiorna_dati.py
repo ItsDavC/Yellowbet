@@ -1,51 +1,48 @@
-"""Yellow Bet - aggiornamento automatico dei dati.
+"""Yellow Bet - aggiornamento automatico dei dati da API-Football (api-sports.io).
 
-Gira su GitHub Actions (vedi .github/workflows/aggiorna.yml) e scrive in data/:
-  SA.json LL.json BL.json L1.json PL.json  -> partite, rose partita per partita (minuti, gialli, rossi), calendario
-  prev.json                                -> totali della stagione precedente per giocatore (prior)
-  coppe.json                               -> calendario Champions League con le squadre collegate ai dati
-  stato.json                               -> esito dell'ultimo aggiornamento (letto dall'app)
+Gira su GitHub Actions e scrive in data/:
+  SA.json LL.json BL.json L1.json PL.json -> partite, minuti/gialli/rossi per giocatore, calendario
+  coppe.json                             -> Champions League e Coppa Italia (calendario + dati giocatori)
+  infortuni.json                         -> infortunati e squalificati per le prossime partite
+  prev.json                              -> totali della stagione scorsa (scaricati piano piano)
+  stato.json                             -> esito dell'ultimo aggiornamento (letto dall'app)
 
-Fonte giocatori: understat.com (endpoint JSON usati dal sito stesso).
-Le partite gia' scaricate restano in cache nei file JSON: ogni notte si scaricano solo quelle nuove.
+La chiave sta nei Secrets di GitHub (API_FOOTBALL_KEY), mai nel codice.
+Il piano gratuito ha 100 richieste al giorno: lo script controlla quante ne restano e si ferma prima.
+Le partite gia' scaricate restano nei file: ogni giro scarica solo quelle nuove (le piu' recenti per prime).
 """
 
 import datetime as dt
-import difflib
 import json
 import os
-import re
 import sys
 import time
-import unicodedata
 
 import requests
 
-BASE = "https://understat.com"
-LEAGUES = {  # chiave app -> slug Understat
-    "SA": ("Serie_A", "Serie A"),
-    "LL": ("La_liga", "Liga"),
-    "BL": ("Bundesliga", "Bundesliga"),
-    "L1": ("Ligue_1", "Ligue 1"),
-    "PL": ("EPL", "Premier League"),  # serve solo per le inglesi in Champions
-}
+API = "https://v3.football.api-sports.io"
+KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 OUT = os.environ.get("DATA_DIR") or os.path.join(os.getcwd(), "data")
-MAX_MATCH_REQUESTS = int(os.environ.get("MAX_MATCH_REQUESTS", "1500"))
-PAUSE = float(os.environ.get("PAUSE", "0.6"))
-BETING_EUROPE = os.environ.get("BETING_EUROPE", "https://new-app-23c44e.netlify.app/data/europe.json")
+RESERVE = int(os.environ.get("RISERVA", "3"))
 
-ROLE = {  # posizione Understat nella partita -> ruolo app
-    "GK": "P",
-    "DC": "DC",
-    "DR": "TE", "DL": "TE", "DMR": "TE", "DML": "TE",
-    "DMC": "MED",
-    "MC": "CEN", "MR": "CEN", "ML": "CEN",
-    "AMC": "TRQ", "AMR": "TRQ", "AML": "TRQ",
-    "FW": "ATT", "FWR": "ATT", "FWL": "ATT",
-    "Sub": "S",
+LEAGUES = {  # chiave app -> (id API-Football, nome)
+    "SA": (135, "Serie A"),
+    "LL": (140, "Liga"),
+    "BL": (78, "Bundesliga"),
+    "L1": (61, "Ligue 1"),
+    "PL": (39, "Premier League"),  # solo per le inglesi in Champions
 }
+CUPS = {"CL": (2, "Champions League"), "CI": (137, "Coppa Italia")}
+FINISHED = {"FT", "AET", "PEN"}
+UPCOMING = {"NS", "TBD"}
+ROLE = {"G": "P", "D": "DIF", "M": "CEN", "F": "ATT", "A": "ATT"}
 
 log_lines = []
+state = {"remaining": None, "used": 0, "pause": 6.5, "last": 0.0}
+
+
+class ApiError(Exception):
+    pass
 
 
 def log(msg):
@@ -62,316 +59,300 @@ def current_season(today=None):
     return today.year if today.month >= 7 else today.year - 1
 
 
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-    "Accept-Language": "en-GB,en;q=0.9",
-})
-_cookies_ok = False
-
-
-def api(path):
-    global _cookies_ok
-    if not _cookies_ok:
+def call(path, **params):
+    if state["remaining"] is not None and path != "/status" and state["remaining"] <= RESERVE:
+        raise ApiError("richieste del giorno finite")
+    wait = state["pause"] - (time.time() - state["last"])
+    if wait > 0:
+        time.sleep(wait)
+    last_err = None
+    for attempt in range(3):
+        state["last"] = time.time()
         try:
-            session.get(BASE, timeout=30)
+            r = requests.get(API + path, params=params, headers={"x-apisports-key": KEY}, timeout=40)
         except requests.RequestException as e:
-            log(f"Homepage Understat non raggiungibile: {e}")
-        _cookies_ok = True
-    url = BASE + path
-    last = None
-    for attempt in range(4):
-        try:
-            r = session.get(url, timeout=30, headers={"X-Requested-With": "XMLHttpRequest", "Referer": BASE + "/"})
-            if r.status_code == 200:
-                return r.json()
-            last = f"HTTP {r.status_code}"
-        except (requests.RequestException, ValueError) as e:
-            last = str(e)
-        time.sleep(2 + attempt * 4)
-    raise RuntimeError(f"{url}: {last}")
+            last_err = str(e)
+            time.sleep(5 + attempt * 10)
+            continue
+        rem = r.headers.get("x-ratelimit-requests-remaining")
+        if rem is not None and rem.lstrip("-").isdigit():
+            state["remaining"] = int(rem)
+        if r.status_code == 429:
+            last_err = "troppe richieste al minuto"
+            time.sleep(65)
+            continue
+        if r.status_code != 200:
+            last_err = f"HTTP {r.status_code}"
+            time.sleep(5)
+            continue
+        js = r.json()
+        if path != "/status":
+            state["used"] += 1
+        errs = js.get("errors")
+        if errs:
+            msg = "; ".join(f"{k}: {v}" for k, v in errs.items()) if isinstance(errs, dict) else str(errs)
+            if "rateLimit" in msg or "Too many" in msg:
+                last_err = msg
+                time.sleep(65)
+                continue
+            raise ApiError(msg)
+        return js
+    raise ApiError(last_err or "errore sconosciuto")
 
 
-def i(x, d=0):
-    try:
-        return int(float(x))
-    except (TypeError, ValueError):
-        return d
-
-
-def load_json(name):
+def load_json(name, default=None):
     p = os.path.join(OUT, name)
     if os.path.exists(p):
         with open(p, encoding="utf-8") as f:
             return json.load(f)
-    return None
+    return default
 
 
 def save_json(name, obj):
     os.makedirs(OUT, exist_ok=True)
     p = os.path.join(OUT, name)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, p)
+    os.replace(p + ".tmp", p)
 
 
-def first_role(pos_string):
-    """Ruolo grezzo dalla stringa della lista giocatori (es. 'D M S')."""
-    t = (pos_string or "").split()
-    if not t:
-        return ""
-    return {"GK": "P", "D": "DC", "M": "CEN", "F": "ATT"}.get(t[0], "")
-
-
-def update_league(key, season, budget):
-    slug, name = LEAGUES[key]
-    old = load_json(f"{key}.json")
-    if not old or old.get("season") != season:
-        old = None
-    data = api(f"/getLeagueData/{slug}/{season}")
-    teams = {}
-    for t in (data.get("teams") or {}).values():
-        teams[str(t["id"])] = t["title"]
-    matches, fixtures = [], []
-    for m in data.get("dates") or []:
-        h, a = i(m["h"]["id"]), i(m["a"]["id"])
-        teams.setdefault(str(h), m["h"]["title"])
-        teams.setdefault(str(a), m["a"]["title"])
-        if m.get("isResult") in (True, "true", 1):
-            matches.append([i(m["id"]), m["datetime"], h, a, i(m["goals"]["h"]), i(m["goals"]["a"])])
-        else:
-            fixtures.append([i(m["id"]), m["datetime"], h, a])
-    matches.sort(key=lambda r: r[1])
-    fixtures.sort(key=lambda r: r[1])
-
-    players = {}
-    for p in data.get("players") or []:
-        players[str(p["id"])] = [p["player_name"], first_role(p.get("position"))]
-
-    rows_by_match = {}
-    if old:
-        for r in old.get("rows", []):
-            rows_by_match.setdefault(r[0], []).append(r)
-        for pid, v in (old.get("players") or {}).items():
-            players.setdefault(pid, v)
-    done = set(rows_by_match)
-    todo = [m for m in matches if m[0] not in done]
-    fetched, failed = 0, 0
-    for m in todo:
-        if budget[0] <= 0:
-            break
-        budget[0] -= 1
-        try:
-            md = api(f"/getMatchData/{m[0]}")
-        except RuntimeError as e:
-            failed += 1
-            log(f"  {key} partita {m[0]}: {e}")
-            continue
-        rows = []
-        for side in ("h", "a"):
-            for p in (md.get("rosters") or {}).get(side, {}).values():
-                pid = i(p["player_id"])
-                players.setdefault(str(pid), [p.get("player", ""), ""])
-                rows.append([m[0], pid, i(p["team_id"]), i(p["time"]), i(p["yellow_card"]), i(p["red_card"]),
-                             ROLE.get(p.get("position", ""), "")])
-        if rows:
-            rows_by_match[m[0]] = rows
-            fetched += 1
-        time.sleep(PAUSE)
-
-    # ruolo prevalente nelle partite di questa stagione (esclusi gli ingressi dalla panchina)
-    count = {}
-    for rows in rows_by_match.values():
-        for r in rows:
-            if r[6] and r[6] != "S":
-                count.setdefault(str(r[1]), {}).setdefault(r[6], 0)
-                count[str(r[1])][r[6]] += 1
-    for pid, c in count.items():
-        if pid in players:
-            players[pid][1] = max(c.items(), key=lambda kv: kv[1])[0]
-
-    played_ids = {m[0] for m in matches}
-    rows_all = [r for mid in sorted(rows_by_match) if mid in played_ids for r in rows_by_match[mid]]
-    missing = len([m for m in matches if m[0] not in rows_by_match])
-    out = {
-        "v": 1, "league": key, "name": name, "season": season,
-        "updated": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "teams": teams, "players": players,
-        "matches": matches, "rows": rows_all, "fixtures": fixtures,
-        "missing": missing,
-    }
-    save_json(f"{key}.json", out)
-    log(f"{key}: {len(matches)} giocate, {len(fixtures)} in calendario, {fetched} nuove scaricate, "
-        f"{failed} errori, {missing} ancora mancanti")
-    return {"ok": True, "played": len(matches), "fixtures": len(fixtures), "new": fetched, "missing": missing,
-            "errors": failed}
-
-
-def update_prev(season):
-    prev_season = season - 1
-    old = load_json("prev.json")
-    if old and old.get("season") == prev_season and len(old.get("leagues", [])) == len(LEAGUES):
-        log("prev.json gia' completo")
-        return {"ok": True, "cached": True}
-    players, leagues_ok = {}, []
-    for key, (slug, _) in LEAGUES.items():
-        try:
-            data = api(f"/getLeagueData/{slug}/{prev_season}")
-        except RuntimeError as e:
-            log(f"prev {key}: {e}")
-            continue
-        for p in data.get("players") or []:
-            pid = str(p["id"])
-            v = players.setdefault(pid, [p["player_name"], 0, 0, 0, first_role(p.get("position"))])
-            v[1] += i(p.get("time"))
-            v[2] += i(p.get("yellow_cards"))
-            v[3] += i(p.get("red_cards"))
-        leagues_ok.append(key)
-        time.sleep(PAUSE)
-    save_json("prev.json", {"season": prev_season, "leagues": leagues_ok, "players": players})
-    log(f"prev.json: {len(players)} giocatori ({', '.join(leagues_ok)})")
-    return {"ok": bool(leagues_ok), "players": len(players)}
-
-
-# ---------- Champions League: calendario e collegamento squadre ----------
-
-ALIAS = {
-    "paris sg": "paris saint germain", "psg": "paris saint germain", "paris saint-germain": "paris saint germain",
-    "ath madrid": "atletico madrid", "atletico de madrid": "atletico madrid", "atletico": "atletico madrid",
-    "man city": "manchester city", "man united": "manchester united", "man utd": "manchester united",
-    "rb leipzig": "rasenballsport leipzig", "leipzig": "rasenballsport leipzig",
-    "dortmund": "borussia dortmund", "leverkusen": "bayer leverkusen", "bayer 04 leverkusen": "bayer leverkusen",
-    "ein frankfurt": "eintracht frankfurt", "frankfurt": "eintracht frankfurt",
-    "m'gladbach": "borussia m.gladbach", "gladbach": "borussia m.gladbach",
-    "bayern munchen": "bayern munich", "bayern": "bayern munich", "fc bayern munchen": "bayern munich",
-    "betis": "real betis", "sociedad": "real sociedad", "ath bilbao": "athletic club", "athletic bilbao": "athletic club",
-    "internazionale": "inter", "inter milan": "inter", "milan": "ac milan",
-    "stuttgart": "vfb stuttgart", "newcastle": "newcastle united", "spurs": "tottenham",
-    "tottenham hotspur": "tottenham", "nott'm forest": "nottingham forest", "nottm forest": "nottingham forest",
-    "wolves": "wolverhampton wanderers", "brighton & hove albion": "brighton", "olympique lyonnais": "lyon",
-    "olympique de marseille": "marseille", "hellas verona": "verona", "celta": "celta vigo", "espanol": "espanyol",
-    "vallecano": "rayo vallecano", "mainz": "mainz 05", "fc koln": "fc cologne", "koln": "fc cologne",
-    "st etienne": "saint-etienne", "west ham united": "west ham", "sporting cp": "sporting lisbon",
-}
-NOISE = {"fc", "cf", "ac", "as", "ssc", "sc", "afc", "calcio", "club", "1913", "1907", "1909", "sv", "vfl", "tsg"}
-
-
-def norm(s):
-    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower().strip()
-    return re.sub(r"\s+", " ", s)
-
-
-def norm_tokens(s):
-    return " ".join(t for t in re.split(r"[^a-z0-9.']+", norm(s)) if t and t not in NOISE)
-
-
-def build_team_index():
-    idx = {}
-    for key in LEAGUES:
-        d = load_json(f"{key}.json")
-        if not d:
-            continue
-        for tid, title in d["teams"].items():
-            ref = f"{key}:{tid}"
-            idx[norm(title)] = ref
-            idx[norm_tokens(title)] = ref
-    return idx
-
-
-def link_team(name, idx):
-    n = norm(name)
-    n = ALIAS.get(n, n)
-    if n in idx:
-        return idx[n]
-    t = norm_tokens(n)
-    if t in idx:
-        return idx[t]
-    close = difflib.get_close_matches(t, list(idx), n=1, cutoff=0.9)
-    return idx[close[0]] if close else None
-
-
-def fetch_cl_fixtures(season):
-    """Prova piu' fonti; restituisce lista [dataISO, casa, trasferta] e il nome della fonte."""
-    tries = [
-        (f"https://fixturedownload.com/feed/json/champions-league-{season}", "fixturedownload"),
-        (f"https://fixturedownload.com/feed/json/uefa-champions-league-{season}", "fixturedownload"),
-    ]
-    for url, src in tries:
-        try:
-            r = requests.get(url, timeout=30, headers={"User-Agent": session.headers["User-Agent"]})
-            if r.status_code == 200:
-                js = r.json()
-                out = []
-                for m in js:
-                    d = (m.get("DateUtc") or "").replace("Z", "").strip()
-                    if m.get("HomeTeam") and m.get("AwayTeam") and d:
-                        out.append([d[:16].replace(" ", "T"), m["HomeTeam"], m["AwayTeam"]])
-                if out:
-                    return out, src + " " + url
-        except (requests.RequestException, ValueError) as e:
-            log(f"CL {url}: {e}")
+def utc_str(iso):
+    """'2026-12-06T17:30:00+00:00' -> '2026-12-06 17:30:00' (UTC)."""
     try:
-        r = requests.get(BETING_EUROPE, timeout=30)
-        if r.status_code == 200:
-            js = r.json()
-            out = [[m[0], m[2], m[3]] for m in js.get("matches", []) if len(m) >= 4 and m[1] == "CL"]
-            if out:
-                return out, "BETing europe.json"
-    except (requests.RequestException, ValueError) as e:
-        log(f"CL BETing: {e}")
-    return [], None
+        d = dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+        return d.strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, AttributeError):
+        return str(iso)[:19].replace("T", " ")
 
 
-def update_cups(season):
-    idx = build_team_index()
-    cl, src = fetch_cl_fixtures(season)
-    if not cl:
-        old = load_json("coppe.json")
-        log("CL: nessuna fonte disponibile, tengo il file precedente")
-        return {"ok": False, "kept": bool(old)}
-    out, unlinked = [], set()
-    for d, h, a in cl:
-        rh, ra = link_team(h, idx), link_team(a, idx)
-        for nm, rf in ((h, rh), (a, ra)):
-            if not rf:
-                unlinked.add(nm)
-        out.append([d, h, a, rh, ra])
-    out.sort(key=lambda r: r[0])
-    save_json("coppe.json", {"updated": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "source": src, "CL": out,
-                             "unlinked": sorted(unlinked)})
-    log(f"CL: {len(out)} partite da {src}; squadre senza dati giocatori: {len(unlinked)}")
-    return {"ok": True, "matches": len(out), "source": src}
+def fetch_fixtures(league_id, season):
+    js = call("/fixtures", league=league_id, season=season)
+    teams, played, upcoming = {}, [], []
+    for f in js.get("response", []):
+        fx, tm, gl = f["fixture"], f["teams"], f["goals"]
+        h, a = tm["home"]["id"], tm["away"]["id"]
+        teams[str(h)] = tm["home"]["name"]
+        teams[str(a)] = tm["away"]["name"]
+        st = (fx.get("status") or {}).get("short")
+        d = utc_str(fx["date"])
+        if st in FINISHED:
+            played.append([fx["id"], d, h, a, gl.get("home") or 0, gl.get("away") or 0])
+        elif st in UPCOMING:
+            upcoming.append([fx["id"], d, h, a, tm["home"]["name"], tm["away"]["name"]])
+    played.sort(key=lambda r: r[1])
+    upcoming.sort(key=lambda r: r[1])
+    return teams, played, upcoming
+
+
+def fetch_players(fixture_id, players):
+    js = call("/fixtures/players", fixture=fixture_id)
+    rows = []
+    for side in js.get("response", []):
+        tid = side["team"]["id"]
+        for p in side.get("players", []):
+            pl = p["player"]
+            st = (p.get("statistics") or [{}])[0]
+            games, cards = st.get("games") or {}, st.get("cards") or {}
+            mins = games.get("minutes") or 0
+            role = ROLE.get(games.get("position") or "", "")
+            pid = pl["id"]
+            if pid is None:
+                continue
+            old = players.get(str(pid))
+            players[str(pid)] = [pl.get("name") or (old[0] if old else ""), role or (old[1] if old else "")]
+            if mins > 0:
+                rows.append([fixture_id, pid, tid, int(mins), int(cards.get("yellow") or 0), int(cards.get("red") or 0), role])
+    return rows
 
 
 def main():
+    if not KEY:
+        log("Manca la chiave API_FOOTBALL_KEY nei Secrets del repository.")
+        save_json("stato.json", {"finished": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "sources": {}, "log": log_lines,
+                                 "error": "chiave mancante"})
+        sys.exit(1)
     season = current_season()
-    log(f"Stagione Understat {season} ({season}/{(season + 1) % 100:02d})")
-    stato = {"started": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "season": season, "sources": {}}
-    budget = [MAX_MATCH_REQUESTS]
-    ok_leagues = 0
-    for key in LEAGUES:
+    stato = {"started": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "season": season, "source": "API-Football",
+             "sources": {}}
+    try:
+        st = call("/status").get("response") or {}
+        plan = (st.get("subscription") or {}).get("plan", "?")
+        req = st.get("requests") or {}
+        lim, cur = req.get("limit_day"), req.get("current")
+        if lim is not None and cur is not None:
+            state["remaining"] = lim - cur
+        state["pause"] = 6.5 if str(plan).lower() == "free" else 0.25
+        stato["plan"] = {"name": plan, "limit_day": lim, "used_before": cur}
+        log(f"Piano {plan}: usate {cur} richieste su {lim} oggi")
+    except ApiError as e:
+        log(f"Stato account: ERRORE {e}")
+        stato["error"] = str(e)
+        stato["finished"] = now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        stato["log"] = log_lines
+        save_json("stato.json", stato)
+        sys.exit(1)
+
+    # 1) calendari (1 richiesta per competizione)
+    files, cup = {}, load_json("coppe.json", {}) or {}
+    cup.setdefault("rows", {})
+    for key, (lid, name) in LEAGUES.items():
+        old = load_json(f"{key}.json")
+        if old and old.get("season") != season:
+            old = None
         try:
-            stato["sources"][key] = update_league(key, season, budget)
-            ok_leagues += 1
-        except Exception as e:  # noqa: BLE001
-            log(f"{key}: ERRORE {e}")
+            teams, played, upcoming = fetch_fixtures(lid, season)
+        except ApiError as e:
+            log(f"{key}: ERRORE calendario {e}")
             stato["sources"][key] = {"ok": False, "error": str(e)[:300]}
-    try:
-        stato["sources"]["prev"] = update_prev(season)
-    except Exception as e:  # noqa: BLE001
-        log(f"prev: ERRORE {e}")
-        stato["sources"]["prev"] = {"ok": False, "error": str(e)[:300]}
-    try:
-        stato["sources"]["CL"] = update_cups(season)
-    except Exception as e:  # noqa: BLE001
-        log(f"CL: ERRORE {e}")
-        stato["sources"]["CL"] = {"ok": False, "error": str(e)[:300]}
-    stato["finished"] = now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+            if old:
+                files[key] = old
+            continue
+        if not played and not upcoming:
+            log(f"{key}: nessuna partita restituita (stagione {season} non disponibile nel piano?)")
+        files[key] = {"v": 2, "league": key, "name": name, "season": season, "teams": teams,
+                      "players": (old or {}).get("players", {}), "matches": played,
+                      "rows": (old or {}).get("rows", []), "fixtures": [u[:4] for u in upcoming]}
+    for key, (lid, name) in CUPS.items():
+        try:
+            teams, played, upcoming = fetch_fixtures(lid, season)
+            cup[key] = [[u[1], u[4], u[5], None, None, u[0], u[2], u[3]] for u in upcoming]
+            cup[key + "_played"] = played
+            cup.setdefault("teams", {}).update(teams)
+            stato["sources"][key] = {"ok": True, "fixtures": len(upcoming), "played": len(played)}
+        except ApiError as e:
+            log(f"{key}: ERRORE calendario {e}")
+            stato["sources"][key] = {"ok": False, "error": str(e)[:300]}
+
+    # squadre -> campionato (gli id delle squadre sono gli stessi in tutte le competizioni)
+    team_league = {}
+    for key in ("PL", "L1", "BL", "LL", "SA"):
+        for tid in (files.get(key) or {}).get("teams", {}):
+            team_league[tid] = key
+    for key in CUPS:
+        for r in cup.get(key, []):
+            r[3] = f"{team_league[str(r[6])]}:{r[6]}" if str(r[6]) in team_league else None
+            r[4] = f"{team_league[str(r[7])]}:{r[7]}" if str(r[7]) in team_league else None
+    cl_teams = {str(t) for r in cup.get("CL", []) for t in (r[6], r[7])}
+    cl_teams |= {str(t) for r in cup.get("CL_played", []) for t in (r[2], r[3])}
+
+    # 2) coda delle partite finite senza dati giocatori, dalle piu' recenti
+    queue = []
+    for key, f in files.items():
+        have = {r[0] for r in f["rows"]}
+        for m in f["matches"]:
+            if m[0] in have:
+                continue
+            if key == "PL" and str(m[2]) not in cl_teams and str(m[3]) not in cl_teams:
+                continue
+            queue.append((m[1], key, m[0]))
+    for key in CUPS:
+        have = {r[0] for r in cup["rows"].get(key, [])}
+        for m in cup.get(key + "_played", []):
+            if m[0] not in have:
+                queue.append((m[1], key, m[0]))
+    queue.sort(reverse=True)
+    log(f"Partite da scaricare: {len(queue)}")
+
+    # 3) infortuni (una volta al giorno, prima dei dettagli partita)
+    inj = load_json("infortuni.json", {}) or {}
+    today = now_utc().strftime("%Y-%m-%d")
+    if inj.get("date") != today:
+        by_fx = {}
+        ok = True
+        for key, lid in [("SA", 135), ("LL", 140), ("BL", 78), ("L1", 61), ("CL", 2)]:
+            try:
+                js = call("/injuries", league=lid, season=season)
+            except ApiError as e:
+                log(f"Infortuni {key}: {e}")
+                ok = False
+                break
+            for it in js.get("response", []):
+                fx = it.get("fixture") or {}
+                if not fx.get("date") or utc_str(fx["date"])[:10] < today:
+                    continue
+                pl = it.get("player") or {}
+                by_fx.setdefault(str(fx.get("id")), []).append(
+                    [pl.get("id"), (it.get("team") or {}).get("id"), pl.get("type") or "", pl.get("reason") or ""])
+        if ok:
+            inj = {"date": today, "byFixture": by_fx}
+            save_json("infortuni.json", inj)
+            log(f"Infortuni/squalifiche: {sum(len(v) for v in by_fx.values())} segnalazioni in {len(by_fx)} partite")
+
+    # 4) dati giocatori partita per partita, finche' ci sono richieste
+    done = 0
+    for _, key, mid in queue:
+        try:
+            if key in files:
+                rows = fetch_players(mid, files[key]["players"])
+                files[key]["rows"].extend(rows)
+            else:
+                pl = cup.setdefault("players", {})
+                rows = fetch_players(mid, pl)
+                cup["rows"].setdefault(key, []).extend(rows)
+            done += 1
+        except ApiError as e:
+            log(f"Stop dettagli partita: {e}")
+            break
+    left = len(queue) - done
+    log(f"Scaricate {done} partite, ne restano {left}")
+
+    # 5) stagione scorsa, solo quando il resto e' completo
+    prev = load_json("prev.json", None)
+    if not prev or prev.get("season") != season - 1:
+        prev = {"season": season - 1, "players": {}, "progress": {}, "leagues": []}
+    if left == 0:
+        for key in ("SA", "LL", "BL", "L1", "PL"):
+            pr = prev["progress"].setdefault(key, {"page": 0, "total": None})
+            while pr["total"] is None or pr["page"] < pr["total"]:
+                try:
+                    js = call("/players", league=LEAGUES[key][0], season=season - 1, page=pr["page"] + 1)
+                except ApiError as e:
+                    log(f"Stagione scorsa {key}: {e}")
+                    break
+                pr["total"] = (js.get("paging") or {}).get("total") or 0
+                pr["page"] += 1
+                for it in js.get("response", []):
+                    p = it["player"]
+                    v = prev["players"].setdefault(str(p["id"]), [p.get("name") or "", 0, 0, 0, ""])
+                    for s in it.get("statistics") or []:
+                        if (s.get("league") or {}).get("id") != LEAGUES[key][0]:
+                            continue
+                        g, c = s.get("games") or {}, s.get("cards") or {}
+                        v[1] += g.get("minutes") or 0
+                        v[2] += c.get("yellow") or 0
+                        v[3] += c.get("red") or 0
+                        v[4] = v[4] or ROLE.get((g.get("position") or "")[:1], "")
+                if pr["total"] == 0:
+                    break
+            if pr["total"] is not None and pr["page"] >= pr["total"] and key not in prev["leagues"]:
+                prev["leagues"].append(key)
+            if state["remaining"] is not None and state["remaining"] <= RESERVE:
+                break
+    save_json("prev.json", prev)
+
+    # 6) salvataggio
+    stamp = now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+    for key, f in files.items():
+        have = {r[0] for r in f["rows"]}
+        f["missing"] = len([m for m in f["matches"] if m[0] not in have and
+                            (key != "PL" or str(m[2]) in cl_teams or str(m[3]) in cl_teams)])
+        f["updated"] = stamp
+        save_json(f"{key}.json", f)
+        stato["sources"][key] = {"ok": True, "played": len(f["matches"]), "fixtures": len(f["fixtures"]),
+                                 "missing": f["missing"], "rows": len(f["rows"])}
+    cup.pop("unlinked", None)
+    cup["updated"] = stamp
+    cup["source"] = "API-Football"
+    save_json("coppe.json", cup)
+    stato["queue_left"] = left
+    stato["requests_used"] = state["used"]
+    stato["requests_left"] = state["remaining"]
+    stato["prev"] = {k: v for k, v in prev["progress"].items()}
+    stato["finished"] = stamp
     stato["log"] = log_lines[-60:]
     save_json("stato.json", stato)
-    if ok_leagues == 0:
-        log("Nessun campionato aggiornato: Understat non risponde a GitHub.")
+    log(f"Richieste usate in questo giro: {state['used']}; rimaste oggi: {state['remaining']}")
+    if not files:
         sys.exit(1)
 
 
